@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <title>Real Estate 3D Cinema - 30s Aerial & POI Projection Viewer</title>
+  <script src="https://cesium.com/downloads/cesiumjs/releases/1.123/Build/Cesium/Cesium.js"></script>
+  <link href="https://cesium.com/downloads/cesiumjs/releases/1.123/Build/Cesium/Widgets/widgets.css" rel="stylesheet" />
+  <style>
+    html, body, #cesiumContainer { width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden; background: #0b1220; }
+    .cesium-viewer-bottom, .cesium-viewer-toolbar { display: none !important; }
+  </style>
+</head>
+<body>
+  <div id="cesiumContainer"></div>
+  <script>
+    window.RE_READY = false;
+    window.RE_ERROR = null;
+    window.RE_POIS = [];
+
+    function easeInOut(t) {
+      return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+    }
+
+    function smootherStep(t) {
+      const c = Math.max(0, Math.min(1, t));
+      return c * c * c * (c * (c * 6 - 15) + 10);
+    }
+
+    async function initViewer() {
+      try {
+        const p = new URLSearchParams(window.location.search);
+        const source = p.get('source') || 'google3d'; // 'google3d' or 'nlsc-ortho'
+        const apiKey = p.get('key') || '';
+        const lat = parseFloat(p.get('lat') || '25.077253');
+        const lon = parseFloat(p.get('lon') || '121.485319');
+        const groundH = parseFloat(p.get('ground_h') || '22');
+        const startBearingDeg = parseFloat(p.get('bearing') || '210');
+        const fovDeg = parseFloat(p.get('fov') || '70');
+
+        const isGoogle3D = (source === 'google3d' && apiKey.length > 0);
+        const effGroundH = isGoogle3D ? groundH : 0.0;
+
+        let viewerOpts = {
+          useDefaultRenderLoop: false,
+          geocoder: false,
+          homeButton: false,
+          sceneModePicker: false,
+          baseLayerPicker: false,
+          navigationHelpButton: false,
+          animation: false,
+          timeline: false,
+          fullscreenButton: false,
+          infoBox: false,
+          selectionIndicator: false,
+          contextOptions: { webgl: { preserveDrawingBuffer: true } }
+        };
+
+        if (isGoogle3D) {
+          viewerOpts.globe = false;
+          viewerOpts.baseLayer = false;
+        } else {
+          // Free official Taiwan NLSC Orthophoto (內政部國土測繪中心正射影像航照圖 PHOTO2)
+          const nlscLayer = p.get('nlsc_layer') || 'PHOTO2';
+          viewerOpts.baseLayer = new Cesium.ImageryLayer(
+            new Cesium.UrlTemplateImageryProvider({
+              url: `https://wmts.nlsc.gov.tw/wmts/${nlscLayer}/default/GoogleMapsCompatible/{z}/{y}/{x}`,
+              maximumLevel: 19,
+              credit: '內政部國土測繪中心 NLSC'
+            })
+          );
+        }
+
+        const viewer = new Cesium.Viewer('cesiumContainer', viewerOpts);
+        viewer.scene.skyAtmosphere.show = true;
+        viewer.scene.sun.show = false;
+        viewer.scene.moon.show = false;
+        viewer.scene.fog.enabled = true;
+        viewer.scene.fog.density = 0.00018;
+
+        let tileset = null;
+        if (isGoogle3D) {
+          tileset = await Cesium.Cesium3DTileset.fromUrl(
+            `https://tile.googleapis.com/v1/3dtiles/root.json?key=${encodeURIComponent(apiKey)}`,
+            { showCreditsOnScreen: false }
+          );
+          tileset.maximumScreenSpaceError = parseFloat(p.get('sse') || '10.0');
+          viewer.scene.primitives.add(tileset);
+        } else {
+          viewer.scene.globe.enableLighting = false;
+          viewer.scene.globe.maximumScreenSpaceError = 3.5;
+        }
+
+        viewer.camera.frustum.fov = Cesium.Math.toRadians(fovDeg);
+
+        const M_PER_LAT = 110900.0;
+        const M_PER_LON = 111320.0 * Math.cos(lat * Math.PI / 180.0);
+        const startRad = startBearingDeg * Math.PI / 180.0;
+
+        window.setPois = function(pois) {
+          window.RE_POIS = pois || [];
+        };
+
+        function computePose(uRaw) {
+          const u = Math.max(0, Math.min(1, uRaw));
+          let r, alt, angleOffsetDeg, tgtAlt;
+
+          if (u < 0.30) {
+            // Act 1 (0-9s): Property facade / street front gentle push-in + initial lift
+            const t = smootherStep(u / 0.30);
+            r = 72.0 - 16.0 * t;         // 72m -> 56m
+            alt = 18.0 + 34.0 * t;       // 18m -> 52m
+            angleOffsetDeg = 14.0 * t;   // subtle 14 deg parallax
+            tgtAlt = 18.0 + 4.0 * t;
+          } else if (u < 0.65) {
+            // Act 2 (9-19.5s): Mid-altitude ascent & orbit revealing 500m amenities
+            const t = smootherStep((u - 0.30) / 0.35);
+            r = 56.0 + 234.0 * t;        // 56m -> 290m
+            alt = 52.0 + 178.0 * t;      // 52m -> 230m
+            angleOffsetDeg = 14.0 + 56.0 * t; // 14 -> 70 deg
+            tgtAlt = 22.0 - 12.0 * t;
+          } else {
+            // Act 3 (19.5-30s): High panoramic sweep revealing 500m-900m MRT & neighborhood
+            const t = smootherStep((u - 0.65) / 0.35);
+            r = 290.0 + 340.0 * t;       // 290m -> 630m
+            alt = 230.0 + 230.0 * t;     // 230m -> 460m
+            angleOffsetDeg = 70.0 + 45.0 * t; // 70 -> 115 deg
+            tgtAlt = 10.0 * (1.0 - t);
+          }
+
+          // Standard compass bearing: 0°=North, 90°=East, 180°=South, 270°=West (clockwise sweep)
+          const angle = startRad + Cesium.Math.toRadians(angleOffsetDeg);
+          const camLon = lon + (Math.sin(angle) * r) / M_PER_LON;
+          const camLat = lat + (Math.cos(angle) * r) / M_PER_LAT;
+          const camH = effGroundH + alt;
+          return { camLon, camLat, camH, tgtLon: lon, tgtLat: lat, tgtH: effGroundH + tgtAlt, alt, r };
+        }
+
+        function projectAllPois(camPos, camDir) {
+          const out = {};
+          const w = viewer.canvas.clientWidth;
+          const h = viewer.canvas.clientHeight;
+          const allPts = [
+            { id: '__property__', lat, lon, alt_offset: isGoogle3D ? 28.0 : 12.0 }
+          ].concat(window.RE_POIS);
+
+          for (const pt of allPts) {
+            const pAlt = effGroundH + (pt.alt_offset !== undefined ? pt.alt_offset : (isGoogle3D ? 18.0 : 4.0));
+            const worldPos = Cesium.Cartesian3.fromDegrees(pt.lon, pt.lat, pAlt);
+            const toPt = Cesium.Cartesian3.subtract(worldPos, camPos, new Cesium.Cartesian3());
+            const inFront = Cesium.Cartesian3.dot(toPt, camDir) > 0;
+            let visible = false, sx = -999, sy = -999;
+            if (inFront) {
+              const win = Cesium.SceneTransforms.worldToWindowCoordinates(viewer.scene, worldPos);
+              if (win && Number.isFinite(win.x) && Number.isFinite(win.y)) {
+                sx = win.x;
+                sy = win.y;
+                visible = (sx >= -40 && sx <= w + 40 && sy >= -40 && sy <= h + 40);
+              }
+            }
+            out[pt.id] = { x: Math.round(sx * 10) / 10, y: Math.round(sy * 10) / 10, visible };
+          }
+          return out;
+        }
+
+        window.setFrame = async function(uRaw, maxWaitSteps = 0) {
+          const pose = computePose(uRaw);
+          const pos = Cesium.Cartesian3.fromDegrees(pose.camLon, pose.camLat, pose.camH);
+          const tgt = Cesium.Cartesian3.fromDegrees(pose.tgtLon, pose.tgtLat, pose.tgtH);
+
+          const dir = Cesium.Cartesian3.normalize(
+            Cesium.Cartesian3.subtract(tgt, pos, new Cesium.Cartesian3()),
+            new Cesium.Cartesian3()
+          );
+          const worldUp = Cesium.Ellipsoid.WGS84.geodeticSurfaceNormal(pos, new Cesium.Cartesian3());
+          const rightBase = Cesium.Cartesian3.normalize(
+            Cesium.Cartesian3.cross(dir, worldUp, new Cesium.Cartesian3()),
+            new Cesium.Cartesian3()
+          );
+          const upBase = Cesium.Cartesian3.normalize(
+            Cesium.Cartesian3.cross(rightBase, dir, new Cesium.Cartesian3()),
+            new Cesium.Cartesian3()
+          );
+
+          viewer.camera.setView({ destination: pos, orientation: { direction: dir, up: upBase } });
+          viewer.scene.render();
+
+          let loaded = true;
+          if (maxWaitSteps > 0) {
+            for (let attempt = 0; attempt < maxWaitSteps; attempt++) {
+              const ready = isGoogle3D ? tileset.tilesLoaded : viewer.scene.globe.tilesLoaded;
+              if (ready) { loaded = true; break; }
+              loaded = false;
+              await new Promise(r => setTimeout(r, 120));
+              viewer.scene.render();
+            }
+          }
+          viewer.scene.render();
+          const projected = projectAllPois(pos, dir);
+          return { loaded, alt: Math.round(pose.alt), r: Math.round(pose.r), projected };
+        };
+
+        window.RE_READY = true;
+      } catch (e) {
+        window.RE_ERROR = String(e);
+      }
+    }
+
+    initViewer();
+  </script>
+</body>
+</html>
