@@ -17,14 +17,12 @@ Supports:
 
 import argparse
 import asyncio
-import base64
 import http.server
 import io
 import json
 import os
 import shutil
 import socketserver
-import struct
 import threading
 import time
 import urllib.parse
@@ -32,67 +30,13 @@ from PIL import Image
 from playwright.async_api import async_playwright
 
 
-def write_mjpeg_avi(output_path: str, jpeg_frames: list[bytes], width: int, height: int, fps: int):
-    num_frames = len(jpeg_frames)
-    usec_per_frame = int(1_000_000 / fps)
-    max_frame_size = max(len(f) for f in jpeg_frames)
-
-    movi_buf = io.BytesIO()
-    movi_buf.write(b"movi")
-    idx_entries = []
-    offset = 4
-    for frame in jpeg_frames:
-        size = len(frame)
-        movi_buf.write(b"00dc")
-        movi_buf.write(struct.pack("<I", size))
-        movi_buf.write(frame)
-        pad = size & 1
-        if pad:
-            movi_buf.write(b"\x00")
-        idx_entries.append((b"00dc", 0x10, offset, size))
-        offset += 8 + size + pad
-    movi_data = movi_buf.getvalue()
-
-    idx_buf = io.BytesIO()
-    for cid, flags, off, sz in idx_entries:
-        idx_buf.write(cid)
-        idx_buf.write(struct.pack("<III", flags, off, sz))
-    idx_data = idx_buf.getvalue()
-
-    avih = struct.pack(
-        "<14I", usec_per_frame, max_frame_size * fps, 0, 0x10,
-        num_frames, 0, 1, max_frame_size, width, height, 0, 0, 0, 0,
-    )
-    strh = (
-        b"vidsMJPG"
-        + struct.pack("<IHHIIIIIIII", 0, 0, 0, 0, 1, fps, 0, num_frames, max_frame_size, 0, 0)
-        + struct.pack("<hhhh", 0, 0, width, height)
-    )
-    strf = struct.pack("<IiiHH4sIiiII", 40, width, height, 1, 24, b"MJPG", width * height * 3, 0, 0, 0, 0)
-
-    def make_chunk(tag: bytes, payload: bytes) -> bytes:
-        pad = b"\x00" if (len(payload) & 1) else b""
-        return tag + struct.pack("<I", len(payload)) + payload + pad
-
-    def make_list(lt: bytes, payload: bytes) -> bytes:
-        body = lt + payload
-        pad = b"\x00" if (len(body) & 1) else b""
-        return b"LIST" + struct.pack("<I", len(body)) + body + pad
-
-    strl = make_list(b"strl", make_chunk(b"strh", strh) + make_chunk(b"strf", strf))
-    hdrl = make_list(b"hdrl", make_chunk(b"avih", avih) + strl)
-    movi_list = b"LIST" + struct.pack("<I", len(movi_data)) + movi_data
-    idx1_chunk = make_chunk(b"idx1", idx_data)
-    riff_body = b"AVI " + hdrl + movi_list + idx1_chunk
-
-    with open(output_path, "wb") as f:
-        f.write(b"RIFF")
-        f.write(struct.pack("<I", len(riff_body)))
-        f.write(riff_body)
+from avi_writer import write_mjpeg_avi
 
 
 def find_chrome() -> str | None:
-    for cand in ("/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser"):
+    for cand in ("/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser",
+                 r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                 r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"):
         if os.path.exists(cand):
             return cand
     return shutil.which("google-chrome") or shutil.which("chromium")
@@ -130,7 +74,7 @@ async def capture_all(args, prop_data: dict, viewer_dir: str, source: str, api_k
 
     qs = urllib.parse.urlencode({
         "source": source,
-        "key": api_key,
+        "reach": max([p["dist_m"] for p in highlights] or [300]),
         "lat": prop["lat"],
         "lon": prop["lon"],
         "ground_h": args.ground_h if args.ground_h is not None else prop.get("ground_h", 22.0),
@@ -160,6 +104,7 @@ async def capture_all(args, prop_data: dict, viewer_dir: str, source: str, api_k
                     "--use-gl=angle",
                     "--use-angle=swiftshader",
                     "--enable-webgl",
+                    "--enable-unsafe-swiftshader",
                     "--ignore-gpu-blocklist",
                     "--no-sandbox",
                 ],
@@ -169,43 +114,40 @@ async def capture_all(args, prop_data: dict, viewer_dir: str, source: str, api_k
                 launch_kwargs["executable_path"] = chrome
 
             browser = await p.chromium.launch(**launch_kwargs)
+            if source == "google3d":
+                cap_w, cap_h = out_w, out_h
+                scale_x = scale_y = 1.0
             page = await browser.new_page(viewport={"width": cap_w, "height": cap_h})
+            if api_key:
+                await page.add_init_script("window.RE_MAP_KEY = " + json.dumps(api_key))
             await page.goto(f"http://127.0.0.1:{port}/viewer_template.html?{qs}", wait_until="domcontentloaded")
             await page.wait_for_function("window.RE_READY === true || window.RE_ERROR !== null", timeout=60000)
             err = await page.evaluate("window.RE_ERROR")
             if err:
-                raise RuntimeError(f"CesiumJS error: {err}")
+                raise RuntimeError("3D initialization failed. Check coverage, API access and network.")
 
             await page.evaluate("pois => window.setPois(pois)", pois_for_js)
 
-            if not args.tracks_only:
-                print(f"[1/2] Pre-caching tiles ({source}) across 3 acts...", flush=True)
-                for u_warm in (0.95, 0.55, 0.15):
-                    t0 = time.time()
-                    res = await page.evaluate(f"window.setFrame({u_warm}, 55)")
-                    print(f"  warm u={u_warm}: loaded={res['loaded']} alt={res['alt']}m ({time.time()-t0:.1f}s)", flush=True)
-
+            if source == "google3d":
+                for position in (0.04, 0.35, 0.78):
+                    trial = await page.evaluate("u => window.setFrame(u, 110)", position)
+                    if not trial["loaded"] or not trial["tileCount"] or not trial["creditsVisible"]:
+                        raise RuntimeError("3D trial failed: visible loaded tiles and attribution required.")
             print(f"[2/2] {'Projecting tracks' if args.tracks_only else 'Capturing'} {total_frames} frames ({args.duration}s @ {args.fps}fps, {out_w}x{out_h})...", flush=True)
             t_cap = time.time()
             for f in range(total_frames):
                 u = f / float(max(1, total_frames - 1))
-                if args.tracks_only:
-                    res = await page.evaluate(f"window.setFrame({u:.6f}, 0)")
-                else:
-                    res = await page.evaluate(f"""async () => {{
-                        const r = await window.setFrame({u:.6f}, 0);
-                        const c = document.querySelector('#cesiumContainer canvas');
-                        r.dataUrl = c.toDataURL('image/jpeg', 0.90);
-                        return r;
-                    }}""")
-                    raw_jpg = base64.b64decode(res["dataUrl"].split(",", 1)[1])
+                res = await page.evaluate("u => window.setFrame(u, 110)", u)
+                if source == "google3d" and not (res["loaded"] and res["tileCount"] and res["creditsVisible"]):
+                    raise RuntimeError(f"3D coverage or attribution missing at frame {f}.")
+                if not args.tracks_only:
+                    jpg = await page.screenshot(type="jpeg", quality=90, animations="allow")
                     if (cap_w, cap_h) != (out_w, out_h):
-                        im = Image.open(io.BytesIO(raw_jpg)).resize((out_w, out_h), Image.Resampling.LANCZOS)
-                        buf = io.BytesIO()
-                        im.save(buf, format="JPEG", quality=88)
-                        frames.append(buf.getvalue())
-                    else:
-                        frames.append(raw_jpg)
+                        with Image.open(io.BytesIO(jpg)) as image:
+                            buf = io.BytesIO()
+                            image.resize((out_w, out_h), Image.Resampling.LANCZOS).save(buf, format="JPEG")
+                            jpg = buf.getvalue()
+                    frames.append(jpg)
 
                 # Scale projected coordinates to output video dimensions
                 scaled_proj = {}
@@ -221,6 +163,8 @@ async def capture_all(args, prop_data: dict, viewer_dir: str, source: str, api_k
                     "u": round(u, 5),
                     "alt_m": res["alt"],
                     "points": scaled_proj,
+                    "camera": res["camera"], "loaded": res["loaded"],
+                    "visible_tiles": res["tileCount"], "credits_visible": res["creditsVisible"],
                 })
 
                 if (f + 1) % 30 == 0 or f == 0 or f == total_frames - 1:
@@ -237,7 +181,7 @@ async def capture_all(args, prop_data: dict, viewer_dir: str, source: str, api_k
 def main():
     parser = argparse.ArgumentParser(description="Capture 30s Real Estate 3D aerial video + POI 2D tracks")
     parser.add_argument("--pois", required=True, help="Path to property_pois.json from fetch_tw_property.py")
-    parser.add_argument("--source", choices=["auto", "google3d", "nlsc-ortho"], default="auto")
+    parser.add_argument("--source", choices=["auto", "google3d", "nlsc-ortho"], default="google3d")
     parser.add_argument("--aspect", choices=["16:9", "9:16"], default="16:9")
     parser.add_argument("--duration", type=int, default=30, help="Total video duration in seconds (default: 30)")
     parser.add_argument("--fps", type=int, default=10, help="Capture FPS (default: 10)")
@@ -253,14 +197,10 @@ def main():
     with open(args.pois, "r", encoding="utf-8") as f:
         prop_data = json.load(f)
 
-    api_key = os.environ.get("GOOGLE_MAPS_API_KEY", "").strip()
-    if args.source == "auto":
-        source = "google3d" if api_key else "nlsc-ortho"
-    elif args.source == "google3d" and not api_key:
-        raise SystemExit("ERROR: --source google3d requires GOOGLE_MAPS_API_KEY in environment (or use --source nlsc-ortho for free preview).")
-    else:
-        source = args.source
-
+    source = "google3d" if args.source == "auto" else args.source
+    api_key = os.environ.get("GOOGLE_MAPS_API_KEY", "") if source == "google3d" else ""
+    if source == "google3d" and not api_key:
+        raise SystemExit("Google 3D credential unavailable. Configure it privately in the runtime.")
     viewer_dir = os.path.dirname(os.path.abspath(__file__))
     frames, track_frames, out_w, out_h = asyncio.run(capture_all(args, prop_data, viewer_dir, source, api_key))
 

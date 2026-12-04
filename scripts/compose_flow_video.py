@@ -267,6 +267,9 @@ def main() -> None:
     parser.add_argument("--config", required=True, help="Path to project JSON config.")
     args = parser.parse_args()
     cfg = json.loads(Path(args.config).read_text(encoding="utf-8"))
+    for key in ("output_16x9", "output_9x16"):
+        if cfg.get(key) and Path(cfg[key]).name.lower().startswith("final"):
+            parser.error("Official delivery requires produce.py publish; choose a preview filename.")
     if cfg.get("output_16x9"):
         render_variant(cfg, Path(cfg["output_16x9"]), vertical=False)
     if cfg.get("output_9x16"):

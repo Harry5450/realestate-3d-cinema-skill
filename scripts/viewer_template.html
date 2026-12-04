@@ -7,7 +7,9 @@
   <link href="https://cesium.com/downloads/cesiumjs/releases/1.123/Build/Cesium/Widgets/widgets.css" rel="stylesheet" />
   <style>
     html, body, #cesiumContainer { width: 100%; height: 100%; margin: 0; padding: 0; overflow: hidden; background: #0b1220; }
-    .cesium-viewer-bottom, .cesium-viewer-toolbar { display: none !important; }
+    .cesium-viewer-toolbar { display: none !important; }
+    .cesium-viewer-bottom { left: 0; right: 0; background: #101923; padding: 3px 8px; }
+    .cesium-credit-textContainer { color: white; }
   </style>
 </head>
 <body>
@@ -30,7 +32,7 @@
       try {
         const p = new URLSearchParams(window.location.search);
         const source = p.get('source') || 'google3d'; // 'google3d' or 'nlsc-ortho'
-        const apiKey = p.get('key') || '';
+        const apiKey = window.RE_MAP_KEY || '';
         const lat = parseFloat(p.get('lat') || '25.077253');
         const lon = parseFloat(p.get('lon') || '121.485319');
         const groundH = parseFloat(p.get('ground_h') || '22');
@@ -38,6 +40,8 @@
         const fovDeg = parseFloat(p.get('fov') || '70');
 
         const isGoogle3D = (source === 'google3d' && apiKey.length > 0);
+        if (source !== 'nlsc-ortho' && !isGoogle3D) throw new Error('Google 3D required');
+        const reach = Math.min(1100, Math.max(230, Number(p.get('reach') || 310) * 1.35));
         const effGroundH = isGoogle3D ? groundH : 0.0;
 
         let viewerOpts = {
@@ -71,6 +75,9 @@
         }
 
         const viewer = new Cesium.Viewer('cesiumContainer', viewerOpts);
+        if (isGoogle3D) {
+          viewer.creditDisplay.addStaticCredit(new Cesium.Credit('Google Maps', true));
+        }
         viewer.scene.skyAtmosphere.show = true;
         viewer.scene.sun.show = false;
         viewer.scene.moon.show = false;
@@ -78,12 +85,14 @@
         viewer.scene.fog.density = 0.00018;
 
         let tileset = null;
+        let tileCount = 0;
         if (isGoogle3D) {
           tileset = await Cesium.Cesium3DTileset.fromUrl(
             `https://tile.googleapis.com/v1/3dtiles/root.json?key=${encodeURIComponent(apiKey)}`,
-            { showCreditsOnScreen: false }
+            { showCreditsOnScreen: true }
           );
           tileset.maximumScreenSpaceError = parseFloat(p.get('sse') || '10.0');
+          tileset.tileVisible.addEventListener(() => { tileCount++; });
           viewer.scene.primitives.add(tileset);
         } else {
           viewer.scene.globe.enableLighting = false;
@@ -106,7 +115,7 @@
 
           if (u < 0.30) {
             // Act 1 (0-9s): Property facade / street front gentle push-in + initial lift
-            const t = smootherStep(u / 0.30);
+            const t = 1 - Math.pow(1 - u / 0.30, 1.65);
             r = 72.0 - 16.0 * t;         // 72m -> 56m
             alt = 18.0 + 34.0 * t;       // 18m -> 52m
             angleOffsetDeg = 14.0 * t;   // subtle 14 deg parallax
@@ -120,9 +129,9 @@
             tgtAlt = 22.0 - 12.0 * t;
           } else {
             // Act 3 (19.5-30s): High panoramic sweep revealing 500m-900m MRT & neighborhood
-            const t = smootherStep((u - 0.65) / 0.35);
-            r = 290.0 + 340.0 * t;       // 290m -> 630m
-            alt = 230.0 + 230.0 * t;     // 230m -> 460m
+            const t = smootherStep((u - 0.65) / 0.21);
+            r = 290.0 + (reach * 1.45 - 290.0) * t;       // 290m -> 630m
+            alt = 230.0 + (reach - 230.0) * t;     // 230m -> 460m
             angleOffsetDeg = 70.0 + 45.0 * t; // 70 -> 115 deg
             tgtAlt = 10.0 * (1.0 - t);
           }
@@ -182,21 +191,32 @@
           );
 
           viewer.camera.setView({ destination: pos, orientation: { direction: dir, up: upBase } });
-          viewer.scene.render();
+          tileCount = 0; viewer.scene.render();
 
           let loaded = true;
           if (maxWaitSteps > 0) {
             for (let attempt = 0; attempt < maxWaitSteps; attempt++) {
-              const ready = isGoogle3D ? tileset.tilesLoaded : viewer.scene.globe.tilesLoaded;
+              const ready = isGoogle3D ? tileset.tilesLoaded && tileCount > 0 : viewer.scene.globe.tilesLoaded;
               if (ready) { loaded = true; break; }
               loaded = false;
               await new Promise(r => setTimeout(r, 120));
-              viewer.scene.render();
+              tileCount = 0; viewer.scene.render();
             }
           }
-          viewer.scene.render();
+          tileCount = 0; viewer.scene.render();
           const projected = projectAllPois(pos, dir);
-          return { loaded, alt: Math.round(pose.alt), r: Math.round(pose.r), projected };
+          const credits = document.querySelector('.cesium-widget-credits');
+          const rect = credits && credits.getBoundingClientRect();
+          const creditItems = credits && credits.querySelector('.cesium-credit-textContainer');
+          const creditsVisible = !!(rect && rect.width > 0 && rect.height > 0 &&
+            rect.left >= -1 && rect.right <= innerWidth + 1 && rect.bottom <= innerHeight + 1 &&
+            rect.top >= innerHeight - 90 && creditItems && Array.from(creditItems.querySelectorAll('.cesium-credit-wrapper')).some(
+              el => el.getBoundingClientRect().width > 0 && getComputedStyle(el).visibility !== 'hidden' &&
+                el.textContent.trim().length > 1 && el.textContent.trim() !== 'Google Maps' &&
+                !el.classList.contains('cesium-credit-delimiter')) &&
+            getComputedStyle(credits).visibility !== 'hidden');
+          loaded = isGoogle3D ? tileset.tilesLoaded && tileCount > 0 : viewer.scene.globe.tilesLoaded;
+          return { loaded, tileCount, creditsVisible, camera: [pose.camLon, pose.camLat, pose.camH], alt: Math.round(pose.alt), r: Math.round(pose.r), projected };
         };
 
         window.RE_READY = true;
